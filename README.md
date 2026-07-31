@@ -1,23 +1,31 @@
-# Google Search Console MCP
+# Google Search Console + Analytics MCP
 
 A self-hosted [MCP](https://modelcontextprotocol.io) server that lets Claude Desktop read your
 Google Search Console data - search analytics, URL inspection, and sitemap status -
-directly in a conversation.
+and your Google Analytics 4 data, directly in a conversation.
 
 Ask things like *"what queries lost the most clicks in the last 28 days?"* or
-*"is this page indexed?"* and Claude answers from your live GSC data.
+*"is this page indexed?"* and Claude answers from your live GSC data. With GA4
+connected too, it can join the two: impressions on one side, what those visitors
+actually did on the other.
 
 ```
 You:    Which pages on my site dropped in average position this month?
 Claude: [calls query_search_analytics] Here are the 10 biggest position drops...
+
+You:    Did those pages lose conversions too?
+Claude: [calls query_ga_report] Three of them did - /pricing is down 40%...
 ```
 
-**Read-only.** The server requests only the `webmasters.readonly` scope, so it can
-never change your site settings, submit sitemaps, or request indexing.
+**Read-only.** The server requests only the `webmasters.readonly` and
+`analytics.readonly` scopes, so it can never change your site settings, submit
+sitemaps, request indexing, or modify anything in Analytics.
 
 ---
 
 ## What you get
+
+**Search Console**
 
 | Tool | What it does |
 |---|---|
@@ -26,28 +34,44 @@ never change your site settings, submit sitemaps, or request indexing.
 | `inspect_url` | Indexing status, coverage state, canonical, and last crawl for a single URL |
 | `list_sitemaps` | Submitted sitemaps with error and warning counts |
 
+**Analytics (GA4)**
+
+| Tool | What it does |
+|---|---|
+| `list_ga_properties` | Every GA4 property the service account can read, with its numeric ID |
+| `query_ga_report` | Sessions / users / pageviews / conversions and any other GA4 metric, by date, page, source, country, device, with filters |
+| `query_ga_realtime` | Who's on the site in the last 30 minutes |
+| `list_ga_dimensions_and_metrics` | The exact API names available on a property, custom ones included |
+
+The two halves are independent. Set up only Search Console and the GA tools just
+report that no properties are visible - nothing breaks.
+
 ## Requirements
 
 - Python 3.10+ (3.12 recommended)
 - A Google Cloud account (free tier is fine)
-- A verified Search Console property you own
+- A verified Search Console property you own, a GA4 property, or both
 
 ---
 
 ## Setup
 
-There are three parts: get a Google credential, give it access to your Search Console
-property, then point Claude at the server. Budget about 10 minutes.
+There are three parts: get a Google credential, give it access to your properties,
+then point Claude at the server. Budget about 10 minutes.
 
 ### Step 1 - Create a Google service account
 
 A service account is a robot user with its own email address. You'll grant *it*
-access to your GSC property, which avoids any interactive OAuth flow.
+access to your GSC and GA4 properties, which avoids any interactive OAuth flow.
+One service account covers both.
 
 1. Go to [console.cloud.google.com](https://console.cloud.google.com) and create or
    select a project.
-2. Enable the API: **APIs & Services → Library** → search for
-   **"Google Search Console API"** → **Enable**.
+2. Enable the APIs: **APIs & Services → Library** → search for and **Enable** each
+   one you want:
+   - **Google Search Console API** (for the GSC tools)
+   - **Google Analytics Data API** (for GA4 reports)
+   - **Google Analytics Admin API** (so `list_ga_properties` can find your property IDs)
 3. **APIs & Services → Credentials → Create Credentials → Service account.**
    Name it anything (e.g. `gsc-mcp`). Skip the optional role and user-access steps.
 4. Open the service account → **Keys → Add key → Create new key → JSON**.
@@ -57,7 +81,7 @@ access to your GSC property, which avoids any interactive OAuth flow.
    `gsc-mcp@your-project.iam.gserviceaccount.com`. You need it in the next step.
 
 > ⚠️ **`service-account.json` is a private key.** Anyone who has it can read your
-> Search Console data. It's already in `.gitignore` - keep it out of git, chat
+> Search Console and Analytics data. It's already in `.gitignore` - keep it out of git, chat
 > messages, and screenshots. If it leaks, delete the key in the Cloud Console and
 > create a new one.
 
@@ -72,6 +96,24 @@ access to your GSC property, which avoids any interactive OAuth flow.
 
 Repeat for each property you want available. Run `list_sites` afterwards to confirm
 what the account can see.
+
+### Step 2b - Grant it access in Google Analytics
+
+Skip this if you only want Search Console. GSC and GA4 have completely separate
+permission systems - adding the service account to one does nothing for the other.
+
+1. Go to [analytics.google.com](https://analytics.google.com).
+2. **Admin → Property access management** (under the *Property* column, not *Account*).
+3. **+ → Add users.** Paste the same service account email from step 1.
+4. Role: **Viewer** is enough for every GA tool here. Uncheck "Notify new users by
+   email" - a service account has no inbox.
+
+You can also grant access at the *Account* level instead, which covers every
+property under it in one go.
+
+Run `list_ga_properties` afterwards. It prints each property's numeric ID, which is
+what `query_ga_report` needs - that's the ID under **Admin → Property details**, not
+the `G-XXXXXXX` measurement ID.
 
 ### Step 3 - Install
 
@@ -182,14 +224,35 @@ the server does not read a `.env` file.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `GSC_SERVICE_ACCOUNT_FILE` | `service-account.json` | Path to your JSON key |
-| `GSC_DEFAULT_SITE_URL` | *(unset)* | Pin to one property so you don't pass `site_url` every call |
+| `GSC_SERVICE_ACCOUNT_FILE` | `service-account.json` | Path to your JSON key. Used for both APIs |
+| `GSC_DEFAULT_SITE_URL` | *(unset)* | Pin to one GSC property so you don't pass `site_url` every call |
+| `GA_DEFAULT_PROPERTY_ID` | *(unset)* | Pin to one GA4 property so you don't pass `property_id` every call. Numeric ID or `properties/123456789` |
 | `PORT` | `8000` | HTTP port. Most hosts set this for you |
 | `HOST` | `0.0.0.0` | Bind address. Set `127.0.0.1` for local-only |
 
-Property URLs come in two shapes and must match Search Console exactly:
+Search Console property URLs come in two shapes and must match GSC exactly:
 `sc-domain:example.com` for domain properties, `https://www.example.com/` (with the
-trailing slash) for URL-prefix properties.
+trailing slash) for URL-prefix properties. GA4 properties are identified by their
+numeric ID instead - `list_ga_properties` will tell you what it is.
+
+### Querying GA4
+
+`query_ga_report` takes GA4's API names for dimensions and metrics. A few that
+cover most questions:
+
+- **Dimensions:** `date`, `pagePath`, `pageTitle`, `sessionSource`, `sessionMedium`,
+  `sessionDefaultChannelGroup`, `country`, `deviceCategory`, `landingPage`
+- **Metrics:** `sessions`, `activeUsers`, `newUsers`, `screenPageViews`,
+  `conversions`, `bounceRate`, `averageSessionDuration`, `totalRevenue`
+
+`list_ga_dimensions_and_metrics` lists everything a property supports, custom
+definitions included. Dates accept `YYYY-MM-DD` or relative forms like `28daysAgo`,
+`yesterday`, `today`. Filters use a compact syntax - `==` exact, `=~` contains,
+comma-separated terms are ANDed:
+
+```
+dimension_filter: "pagePath=~/blog,country==Germany"
+```
 
 ---
 
@@ -213,17 +276,36 @@ actual error.
 **"No data returned for that query"** - GSC data lags roughly 2–3 days. A range ending
 today often has no rows yet; try an end date a few days back.
 
+**`list_ga_properties` returns "No GA4 properties found"** - the service account
+hasn't been added in Analytics. This is a *different* grant from Search Console; do
+step 2b. Note it must be under **Property access management**, and changes can take a
+minute to propagate.
+
+**`403` on a GA tool but `list_ga_properties` works** - the account can see the
+property list but not that specific property. Check its role is at least Viewer on
+the property you're querying.
+
+**`404` from a GA tool** - you're probably passing the measurement ID (`G-XXXXXXX`).
+The tools need the numeric property ID from **Admin → Property details**.
+
+**`403` with "Google Analytics Admin API has not been used in project..."** - step 1.2
+only enabled some of the APIs. Enable all three, then wait a minute.
+
+**Unknown dimension/metric name** - GA4's API names differ from the UI labels
+(`screenPageViews`, not "Views"). Run `list_ga_dimensions_and_metrics` with a
+`search` term to find the right one.
+
 ---
 
 ## Security
 
-- The server holds a **read-only** GSC scope. It cannot modify anything in your
-  Search Console account.
+- The server holds **read-only** scopes for both APIs. It cannot modify anything in
+  your Search Console or Analytics account.
 - **Never commit `service-account.json`.** It's gitignored here; that protection
   doesn't follow the file if you copy it elsewhere.
 - **A deployed HTTP server is unauthenticated.** MCP's streamable HTTP transport ships
   with no auth, so anyone who learns your URL can call these tools and read your
-  Search Console data. For anything past personal use, put it behind an
+  Search Console and Analytics data. For anything past personal use, put it behind an
   authenticating proxy or add a bearer-token check in `server.py`. If you only use
   Claude Desktop or Claude Code, prefer Option A and never expose it at all.
 - Each person running this uses **their own** service account and **their own**
